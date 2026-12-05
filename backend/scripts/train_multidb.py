@@ -22,6 +22,26 @@ import traceback
 from pathlib import Path
 
 import numpy as np
+import keras
+
+
+@keras.saving.register_keras_serializable(package="NeuroCardio")
+class SparseFocalLoss(keras.losses.Loss):
+    def __init__(self, gamma=2.0, **kwargs):
+        super().__init__(**kwargs)
+        self.gamma = float(gamma)
+
+    def call(self, y_true, y_pred):
+        y_true = keras.ops.cast(keras.ops.reshape(y_true, (-1,)), "int32")
+        y_pred = keras.ops.clip(y_pred, 1e-7, 1.0)
+        p_t = keras.ops.sum(y_pred * keras.ops.one_hot(y_true, 4), axis=-1)
+        p_t = keras.ops.clip(p_t, 1e-7, 1.0)
+        return -keras.ops.power(1.0 - p_t, self.gamma) * keras.ops.log(p_t)
+
+    def get_config(self):
+        config = super().get_config()
+        config.update({"gamma": self.gamma})
+        return config
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -46,6 +66,10 @@ def make_env(a, smoke: bool = False) -> T.Env:
     env = T.Env(data, a.splits, a.out, a.model_config, a.allow_cpu)
     if smoke:
         env = T.Env(env.data, env.splits, env.out / "smoke", env.model_config, a.allow_cpu)
+    registry = getattr(a, "registry", None)
+    if registry:
+        path = Path(registry)
+        env.registry = path if path.is_absolute() else env.out / path
     return env
 
 
@@ -70,8 +94,14 @@ def part(data: dict, split: dict, name: str, stride: int = 1) -> dict:
             **{k: data[k][idx].astype(str) for k in ("record", "patient", "db")}}
 
 
-def run_id(model: str, seed: int, tag: str = "") -> str:
-    return f"{SPLIT}__{model}__seed{seed}{tag}"
+def run_id(model: str, seed: int, tag: str = "", loss: str = "ce", focal_gamma: float = 2.0,
+           no_class_weights: bool = False) -> str:
+    variant = model
+    if loss == "focal":
+        variant = f"{model}__focal_g{focal_gamma:g}"
+    elif no_class_weights:
+        variant = f"{model}__ce_no_weights"
+    return f"{SPLIT}__{variant}__seed{seed}{tag}"
 
 
 def model_file(env: T.Env, rid: str, model: str) -> Path:
@@ -86,9 +116,15 @@ def completed(env: T.Env, rid: str, fingerprint: dict | None = None) -> dict | N
     return None
 
 
-def fingerprint_for(split: dict, split_sha: str, model: str, seed: int, max_epochs: int, limit: int) -> dict:
-    return {"protocol": PROTOCOL, "model": model, "seed": seed, "split_sha256": split_sha,
-            "data_sha256": split["data_sha256"][DEV_FILE], "max_epochs": max_epochs, "limit": limit, "batch_size": BATCH}
+def fingerprint_for(split: dict, split_sha: str, model: str, seed: int, max_epochs: int, limit: int,
+                    loss: str = "ce", focal_gamma: float = 2.0, no_class_weights: bool = False) -> dict:
+    fp = {"protocol": PROTOCOL, "model": model, "seed": seed, "split_sha256": split_sha,
+          "data_sha256": split["data_sha256"][DEV_FILE], "max_epochs": max_epochs, "limit": limit,
+          "batch_size": BATCH}
+    if loss != "ce" or no_class_weights:
+        fp.update({"loss": loss, "focal_gamma": focal_gamma if loss == "focal" else None,
+                   "no_class_weights": no_class_weights})
+    return fp
 
 
 def predict_proba(model_name: str, model, X: np.ndarray, rr: np.ndarray, rr_mean, rr_std) -> tuple[np.ndarray, np.ndarray | None]:
@@ -104,14 +140,15 @@ def predict_proba(model_name: str, model, X: np.ndarray, rr: np.ndarray, rr_mean
     return out, None
 
 
-def train_neural(env, name, seed, tr, va, max_epochs, rid, out):
+def train_neural(env, name, seed, tr, va, max_epochs, rid, out, loss: str = "ce",
+                 focal_gamma: float = 2.0, no_class_weights: bool = False):
     import keras
     keras.backend.clear_session()
     keras.utils.set_random_seed(seed)
     counts = np.bincount(tr["y"], minlength=4)                       # training only, before augmentation
     X, y, rr = T.augment(env.cfg, tr["X"][..., None], tr["y"], tr["rr"], seed)
     mean, std = rr.mean(0), rr.std(0) + 1e-8                         # training only
-    weights = T.class_weights("sqrt_weighted_ce", counts.astype(np.float64))
+    weights = np.ones(len(counts), dtype=np.float64) if no_class_weights else T.class_weights("sqrt_weighted_ce", counts.astype(np.float64))
     model = M.build(name)
     use_rr = name in M.USES_RR
     x_train = [X, (rr - mean) / std] if use_rr else X
@@ -119,14 +156,22 @@ def train_neural(env, name, seed, tr, va, max_epochs, rid, out):
              "rr_mean": mean.tolist(), "rr_std": std.tolist(), "parameter_count": int(model.count_params()),
              "trainable_parameter_count": int(sum(int(np.prod(v.shape)) for v in model.trainable_weights)),
              "steps_per_epoch": int(np.ceil(len(y) / BATCH))}
+    if loss != "ce" or no_class_weights:
+        extra.update({"loss": loss, "focal_gamma": focal_gamma if loss == "focal" else None,
+                      "no_class_weights": no_class_weights})
     if name in M.S_HEAD:
+        if loss == "focal":
+            raise ValueError("focal loss is not supported for rr_fusion_attn_shead; use ce or run the model without S head")
         pos = float((y == 1).sum())
         extra["s_head"] = {"lambda": S_HEAD_LAMBDA, "positive_weight": float(np.sqrt((len(y) - pos) / pos)), "used_at_inference": False}
         model.compile(optimizer=keras.optimizers.Adam(LR), loss=M.s_head_loss(weights, extra["s_head"]["positive_weight"], S_HEAD_LAMBDA))
         sample_weight = None                                          # class weights are inside the loss
     else:
-        model.compile(optimizer=keras.optimizers.Adam(LR), loss="sparse_categorical_crossentropy")
-        sample_weight = weights[y].astype(np.float32)
+        if loss == "focal":
+            model.compile(optimizer=keras.optimizers.Adam(LR), loss=SparseFocalLoss(gamma=focal_gamma))
+        else:
+            model.compile(optimizer=keras.optimizers.Adam(LR), loss="sparse_categorical_crossentropy")
+        sample_weight = None if no_class_weights else weights[y].astype(np.float32)
     history, t0, steps = [], time.time(), extra["steps_per_epoch"]
 
     class Monitor(keras.callbacks.Callback):
@@ -202,12 +247,19 @@ def train_gbm(seed, tr, va, rid, out, smoke):
     return best_model.predict_proba(Xva).astype(np.float32), None, extra
 
 
-def train(env: T.Env, name: str, seed: int, max_epochs: int = MAX_EPOCHS, tag: str = "", limit: int = 0) -> dict:
+def train(env: T.Env, name: str, seed: int, max_epochs: int = MAX_EPOCHS, tag: str = "", limit: int = 0,
+          loss: str = "ce", focal_gamma: float = 2.0, no_class_weights: bool = False) -> dict:
     if limit and not tag:
         raise ValueError("--limit is only for smoke runs; give them a --tag")
-    rid = run_id(name, seed, tag)
+    if loss not in ("ce", "focal"):
+        raise ValueError("loss must be ce or focal")
+    if loss == "focal" and name in M.S_HEAD:
+        raise ValueError("focal loss is not supported for rr_fusion_attn_shead; use ce or run the model without S head")
+    if name == "gbm" and (loss == "focal" or no_class_weights):
+        raise ValueError("loss=no focal/no-class-weights options are neural-model options; GBM uses sqrt weights")
+    rid = run_id(name, seed, tag, loss, focal_gamma, no_class_weights)
     split, split_sha = load_split(env)
-    fp = fingerprint_for(split, split_sha, name, seed, max_epochs, limit)
+    fp = fingerprint_for(split, split_sha, name, seed, max_epochs, limit, loss, focal_gamma, no_class_weights)
     done = completed(env, rid, fp)
     if done:
         print(f"[{rid}] already completed; skipping", flush=True)
@@ -218,6 +270,9 @@ def train(env: T.Env, name: str, seed: int, max_epochs: int = MAX_EPOCHS, tag: s
     entry = {"run_id": rid, "kind": "multidb_training", "variant": name, "split": SPLIT, "seed": seed, "status": "running",
              "started_at": T.now(), "fingerprint": fp, "script_sha256": T.sha256(Path(__file__)),
              "models_sha256": T.sha256(HERE / "models_multidb.py")}
+    if loss != "ce" or no_class_weights:
+        entry.update({"loss": loss, "focal_gamma": focal_gamma if loss == "focal" else None,
+                      "no_class_weights": no_class_weights})
     if tag:
         entry["note"] = "smoke run; not a result"
     T.register(env, entry, new_attempt=True)
@@ -239,7 +294,9 @@ def train(env: T.Env, name: str, seed: int, max_epochs: int = MAX_EPOCHS, tag: s
             probs, s_aux, extra = train_gbm(seed, tr, va, rid, out, bool(limit))
         else:
             entry["environment"] = T.setup_tf(env)
-            probs, s_aux, extra = train_neural(env, name, seed, tr, va, max_epochs, rid, out)
+            probs, s_aux, extra = train_neural(env, name, seed, tr, va, max_epochs, rid, out,
+                                               loss=loss, focal_gamma=focal_gamma,
+                                               no_class_weights=no_class_weights)
         arrays = {"probs": probs, "y": va["y"], "record": va["record"], "patient": va["patient"], "db": va["db"]}
         if s_aux is not None:
             arrays["s_aux"] = s_aux
@@ -268,6 +325,12 @@ if __name__ == "__main__":
     ap.add_argument("--max-epochs", type=int, default=MAX_EPOCHS)
     ap.add_argument("--tag", default="")
     ap.add_argument("--limit", type=int, default=0, help="smoke runs only: train on N random windows")
+    ap.add_argument("--loss", choices=["ce", "focal"], default="ce")
+    ap.add_argument("--focal-gamma", type=float, default=2.0)
+    ap.add_argument("--no-class-weights", action="store_true")
+    ap.add_argument("--registry", default="experiments.json",
+                    help="registry file name relative to the output directory")
     T.add_path_args(ap)
     a = ap.parse_args()
-    train(make_env(a), a.model, a.seed, max_epochs=a.max_epochs, tag=a.tag, limit=a.limit)
+    train(make_env(a), a.model, a.seed, max_epochs=a.max_epochs, tag=a.tag, limit=a.limit,
+          loss=a.loss, focal_gamma=a.focal_gamma, no_class_weights=a.no_class_weights)

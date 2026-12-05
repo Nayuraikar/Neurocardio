@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Multi-database study: all runs on both GPUs, then the validation evaluation. Run again to resume.
 #   --smoke      tiny end-to-end check, including a rehearsal of final_test.py (results mean nothing)
+#   --smoke-subset  1 epoch on about 5,000 training windows (no final-test rehearsal)
 #   --estimate   print the T4 time projection
 # Other arguments (--data, --out, --max-hours, --workers, --resume-from, --allow-cpu) are passed on.
 set -euo pipefail

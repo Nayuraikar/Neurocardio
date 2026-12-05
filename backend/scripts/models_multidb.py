@@ -10,13 +10,80 @@ NOT trained in this study.
 from __future__ import annotations
 
 import numpy as np
+import keras
 
 CLASSES = ["N", "S", "V", "F"]
-NEURAL = ["cnn_bilstm", "rr_fusion", "rr_fusion_attn", "rr_fusion_attn_shead", "cnn", "lstm", "resnet1d"]
-ALL_MODELS = NEURAL + ["gbm"]
-USES_RR = {"rr_fusion", "rr_fusion_attn", "rr_fusion_attn_shead", "gbm"}
+LEGACY_NEURAL = ["cnn_bilstm", "rr_fusion", "rr_fusion_attn", "rr_fusion_attn_shead", "cnn", "lstm", "resnet1d"]
+V2_MODELS = ["cnn_transformer", "cnn_transformer_rr"]
+NEURAL = ["cnn_bilstm", "rr_fusion", "rr_fusion_attn", "rr_fusion_attn_shead", "cnn", "lstm", "resnet1d",
+          "cnn_transformer", "cnn_transformer_rr"]
+# Kept unchanged for existing evaluation and final-test code.  V2 experiments
+# use ALL_MODELS_V2 explicitly and never alter the published run set.
+ALL_MODELS = ["cnn_bilstm", "rr_fusion", "rr_fusion_attn", "rr_fusion_attn_shead", "cnn", "lstm", "resnet1d", "gbm"]
+ALL_MODELS_V2 = ["cnn_bilstm", "rr_fusion", "rr_fusion_attn", "rr_fusion_attn_shead", "cnn", "lstm", "resnet1d",
+                 "gbm", "cnn_transformer", "cnn_transformer_rr"]
+USES_RR = {"rr_fusion", "rr_fusion_attn", "rr_fusion_attn_shead", "gbm", "cnn_transformer_rr"}
 S_HEAD = {"rr_fusion_attn_shead"}
 N_RR = 5
+
+
+@keras.saving.register_keras_serializable(package="NeuroCardio")
+class LearnedPositionalEmbedding(keras.layers.Layer):
+    def __init__(self, sequence_length=180, width=64, **kwargs):
+        super().__init__(**kwargs)
+        self.sequence_length = sequence_length
+        self.width = width
+        self.position_embeddings = keras.layers.Embedding(sequence_length, width)
+
+    def call(self, inputs):
+        positions = keras.ops.arange(self.sequence_length)
+        positions = keras.ops.cast(positions, "int32")
+        return inputs + keras.ops.expand_dims(self.position_embeddings(positions), 0)
+
+    def get_config(self):
+        config = super().get_config()
+        config.update({"sequence_length": self.sequence_length, "width": self.width})
+        return config
+
+
+@keras.saving.register_keras_serializable(package="NeuroCardio")
+class TransformerEncoderBlock(keras.layers.Layer):
+    def __init__(self, heads=4, width=64, ff_dim=128, dropout=0.1, **kwargs):
+        super().__init__(**kwargs)
+        self.heads = heads
+        self.width = width
+        self.ff_dim = ff_dim
+        self.dropout = dropout
+        self.norm1 = keras.layers.LayerNormalization(epsilon=1e-6)
+        self.attention = keras.layers.MultiHeadAttention(
+            num_heads=heads, key_dim=width // heads, dropout=dropout
+        )
+        self.dropout1 = keras.layers.Dropout(dropout)
+        self.norm2 = keras.layers.LayerNormalization(epsilon=1e-6)
+        self.ffn1 = keras.layers.Dense(ff_dim, activation="gelu")
+        self.dropout2 = keras.layers.Dropout(dropout)
+        self.ffn2 = keras.layers.Dense(width)
+        self.dropout3 = keras.layers.Dropout(dropout)
+
+    def call(self, inputs, training=False):
+        normed = self.norm1(inputs)
+        attended = self.attention(normed, normed, training=training)
+        x = inputs + self.dropout1(attended, training=training)
+        normed = self.norm2(x)
+        ffn = self.ffn1(normed)
+        ffn = self.dropout2(ffn, training=training)
+        ffn = self.ffn2(ffn)
+        return x + self.dropout3(ffn, training=training)
+
+    def get_config(self):
+        config = super().get_config()
+        config.update({
+            "heads": self.heads,
+            "width": self.width,
+            "ff_dim": self.ff_dim,
+            "dropout": self.dropout,
+        })
+        return config
 
 
 def _backbone(layers, inp):
@@ -59,6 +126,17 @@ def build(name: str):
             s = layers.Dense(32, activation="relu", name="s_hidden")(fused)
             s = layers.Dense(1, activation="sigmoid", name="s_prob")(s)
             out = layers.Concatenate(name="probs_and_s")([out, s])
+    elif name in ("cnn_transformer", "cnn_transformer_rr"):
+        seq = _backbone(layers, inp)
+        seq = layers.Dense(64, name="transformer_projection")(seq)
+        seq = LearnedPositionalEmbedding(sequence_length=180, width=64, name="learned_position")(seq)
+        seq = TransformerEncoderBlock(heads=4, width=64, ff_dim=128, dropout=0.1, name="transformer_block1")(seq)
+        seq = TransformerEncoderBlock(heads=4, width=64, ff_dim=128, dropout=0.1, name="transformer_block2")(seq)
+        h = layers.GlobalAveragePooling1D(name="transformer_pool")(seq)
+        if name == "cnn_transformer_rr":
+            rr = layers.Dense(16, activation="relu", name="rr_dense")(rr_in)
+            h = layers.Concatenate(name="fuse")([h, rr])
+        out = _head(layers, layers.Dropout(0.4)(h), name="probs")
     elif name == "cnn":
         h = layers.MaxPooling1D(20)(_backbone(layers, inp))    # keeps coarse position: the target beat is the central one
         out = _head(layers, layers.Dropout(0.4)(layers.Flatten()(h)))

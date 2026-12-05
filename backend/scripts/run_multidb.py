@@ -67,7 +67,7 @@ def gpu_count() -> int:
 
 class Runner:
     def __init__(self, env, a):
-        self.env, self.a, self.tag = env, a, "__smoke" if a.smoke else ""
+        self.env, self.a, self.tag = env, a, "__smoke" if (a.smoke or a.smoke_subset) else ""
         self.failed, self.durations, self.deferred = [], [], 0
         self.children: set[subprocess.Popen] = set()
         self.lock = threading.Lock()
@@ -80,6 +80,13 @@ class Runner:
             cmd.append("--allow-cpu")
         if self.a.smoke:
             cmd += ["--tag", self.tag, "--limit", "2048", "--max-epochs", "1"]
+        elif self.a.smoke_subset:
+            cmd += ["--tag", self.tag, "--limit", "5000", "--max-epochs", "1"]
+        cmd += ["--loss", self.a.loss, "--focal-gamma", str(self.a.focal_gamma)]
+        if self.a.no_class_weights:
+            cmd.append("--no-class-weights")
+        if getattr(self.a, "registry", "experiments.json") != "experiments.json":
+            cmd += ["--registry", self.a.registry]
         return cmd
 
     def longest(self, model) -> float:
@@ -88,7 +95,7 @@ class Runner:
         return max(past + self.durations, default=0)
 
     def one(self, slot: str, gpu: str | None, model: str, seed: int, position: str) -> None:
-        rid = TM.run_id(model, seed, self.tag)
+        rid = TM.run_id(model, seed, self.tag, self.a.loss, self.a.focal_gamma, self.a.no_class_weights)
         env = dict(os.environ)
         if gpu is not None:
             env["CUDA_VISIBLE_DEVICES"] = gpu
@@ -121,9 +128,14 @@ class Runner:
 
     def block(self, jobs: list[tuple[str, int]], slots: list[tuple[str, str | None]]) -> None:
         split, sha = TM.load_split(self.env)
-        epochs, limit = (1, 2048) if self.a.smoke else (TM.MAX_EPOCHS, 0)
+        epochs, limit = (1, 2048) if self.a.smoke else ((1, 5000) if self.a.smoke_subset else (TM.MAX_EPOCHS, 0))
         todo = [(m, s) for m, s in jobs
-                if not TM.completed(self.env, TM.run_id(m, s, self.tag), TM.fingerprint_for(split, sha, m, s, epochs, limit))]
+                if not TM.completed(
+                    self.env,
+                    TM.run_id(m, s, self.tag, self.a.loss, self.a.focal_gamma, self.a.no_class_weights),
+                    TM.fingerprint_for(split, sha, m, s, epochs, limit, self.a.loss,
+                                       self.a.focal_gamma, self.a.no_class_weights)
+                )]
         print(f"{len(jobs)} runs in this block; {len(jobs) - len(todo)} already finished; {len(todo)} to do on {len(slots)} slot(s)", flush=True)
         q: queue.Queue = queue.Queue()
         for i, job in enumerate(todo, 1):
@@ -160,17 +172,27 @@ class Runner:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--smoke", action="store_true")
+    ap.add_argument("--smoke-subset", action="store_true", help="train 1 epoch on about 5,000 training windows")
     ap.add_argument("--estimate", action="store_true")
     ap.add_argument("--max-hours", type=float, default=8.5, help="stop cleanly before this many hours (0 = no limit)")
     ap.add_argument("--workers", type=int, help="parallel neural processes (default: one per GPU)")
-    ap.add_argument("--models", nargs="*", default=M.ALL_MODELS, choices=M.ALL_MODELS)
+    ap.add_argument("--models", nargs="*", default=M.ALL_MODELS, choices=M.ALL_MODELS + M.V2_MODELS)
     ap.add_argument("--resume-from", nargs="*", default=[], help="earlier results folders or zips")
+    ap.add_argument("--loss", choices=["ce", "focal"], default="ce")
+    ap.add_argument("--focal-gamma", type=float, default=2.0)
+    ap.add_argument("--no-class-weights", action="store_true")
+    ap.add_argument("--registry", default="experiments.json",
+                    help="registry file name; use experiments_kaggle_v2.json for new experiments")
     T.add_path_args(ap)
     a = ap.parse_args()
     if a.estimate:
         estimate(a.workers or 2)
         return
     env = TM.make_env(a, a.smoke)
+    registry = getattr(a, "registry", "experiments.json")
+    if registry != "experiments.json":
+        path = Path(registry)
+        env.registry = path if path.is_absolute() else env.out / path
     if not a.smoke:
         E.restore(env, a.resume_from)                                  # merges; earlier registry entries are never dropped
     env.out.mkdir(parents=True, exist_ok=True)
@@ -179,8 +201,9 @@ def main() -> None:
         sys.exit(f"data file not found: {env.data}")
     assert T.sha256(env.data) == split["data_sha256"][TM.DEV_FILE], f"{env.data} does not match the split's recorded SHA-256"
     gpus = gpu_count()
-    if not gpus and not env.allow_cpu:
-        sys.exit("No GPU found. Choose the GPU T4 x2 accelerator, or pass --allow-cpu for a smoke test.")
+    if not gpus:
+        env.allow_cpu = True
+        print("No GPU found: selecting CPU automatically.", flush=True)
     slots = [(f"gpu{i}", str(i)) for i in range(gpus)][: a.workers or gpus] if gpus else [(f"cpu{i}", None) for i in range(a.workers or 1)]
     if gpus == 1:
         print("Only one GPU visible: neural runs go one at a time.", flush=True)
