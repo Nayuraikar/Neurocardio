@@ -68,6 +68,10 @@ def gpu_count() -> int:
 class Runner:
     def __init__(self, env, a):
         self.env, self.a, self.tag = env, a, "__smoke" if (a.smoke or a.smoke_subset) else ""
+        self.dbs = TM.parse_dbs(getattr(a, "train_dbs", None))
+        self.match = getattr(a, "match_train_size_to", None)
+        self.fset = getattr(a, "feature_set", "all")
+        self.condition = TM.condition_label(self.dbs, self.match, self.fset)
         self.failed, self.durations, self.deferred = [], [], 0
         self.children: set[subprocess.Popen] = set()
         self.lock = threading.Lock()
@@ -85,6 +89,12 @@ class Runner:
         cmd += ["--loss", self.a.loss, "--focal-gamma", str(self.a.focal_gamma)]
         if self.a.no_class_weights:
             cmd.append("--no-class-weights")
+        if self.dbs:
+            cmd += ["--train-dbs", ",".join(self.dbs)]
+        if self.match:
+            cmd += ["--match-train-size-to", self.match]
+        if self.fset != "all":
+            cmd += ["--feature-set", self.fset]
         if getattr(self.a, "registry", "experiments.json") != "experiments.json":
             cmd += ["--registry", self.a.registry]
         return cmd
@@ -95,7 +105,7 @@ class Runner:
         return max(past + self.durations, default=0)
 
     def one(self, slot: str, gpu: str | None, model: str, seed: int, position: str) -> None:
-        rid = TM.run_id(model, seed, self.tag, self.a.loss, self.a.focal_gamma, self.a.no_class_weights)
+        rid = TM.run_id(model, seed, self.tag, self.a.loss, self.a.focal_gamma, self.a.no_class_weights, self.condition)
         env = dict(os.environ)
         if gpu is not None:
             env["CUDA_VISIBLE_DEVICES"] = gpu
@@ -132,9 +142,10 @@ class Runner:
         todo = [(m, s) for m, s in jobs
                 if not TM.completed(
                     self.env,
-                    TM.run_id(m, s, self.tag, self.a.loss, self.a.focal_gamma, self.a.no_class_weights),
+                    TM.run_id(m, s, self.tag, self.a.loss, self.a.focal_gamma, self.a.no_class_weights, self.condition),
                     TM.fingerprint_for(split, sha, m, s, epochs, limit, self.a.loss,
-                                       self.a.focal_gamma, self.a.no_class_weights)
+                                       self.a.focal_gamma, self.a.no_class_weights,
+                                       self.dbs, self.match, self.fset)
                 )]
         print(f"{len(jobs)} runs in this block; {len(jobs) - len(todo)} already finished; {len(todo)} to do on {len(slots)} slot(s)", flush=True)
         q: queue.Queue = queue.Queue()
@@ -181,6 +192,10 @@ def main() -> None:
     ap.add_argument("--loss", choices=["ce", "focal"], default="ce")
     ap.add_argument("--focal-gamma", type=float, default=2.0)
     ap.add_argument("--no-class-weights", action="store_true")
+    ap.add_argument("--train-dbs", default=None, help="ablation: train on these databases only, e.g. mitdb,svdb")
+    ap.add_argument("--match-train-size-to", choices=TM.KNOWN_DBS, default=None,
+                    help="ablation: patient-level subsample to this database's training beat count")
+    ap.add_argument("--feature-set", choices=TM.FEATURE_SETS, default="all", help="ablation, with --models gbm")
     ap.add_argument("--registry", default="experiments.json",
                     help="registry file name; use experiments_kaggle_v2.json for new experiments")
     T.add_path_args(ap)
@@ -188,12 +203,18 @@ def main() -> None:
     if a.estimate:
         estimate(a.workers or 2)
         return
+    ablation = TM.ablation_active(TM.parse_dbs(a.train_dbs), a.match_train_size_to, a.feature_set)
+    if ablation:
+        if a.feature_set != "all" and set(a.models) != {"gbm"}:
+            sys.exit("--feature-set applies to the gbm model only: pass --models gbm")
+        if a.registry != TM.ABLATION_REGISTRY:
+            sys.exit(f"ablation runs must use --registry {TM.ABLATION_REGISTRY}")
     env = TM.make_env(a, a.smoke)
     registry = getattr(a, "registry", "experiments.json")
     if registry != "experiments.json":
         path = Path(registry)
         env.registry = path if path.is_absolute() else env.out / path
-    if not a.smoke:
+    if not a.smoke and not ablation:                                   # ablations never import the study's registry or runs;
         E.restore(env, a.resume_from)                                  # merges; earlier registry entries are never dropped
     env.out.mkdir(parents=True, exist_ok=True)
     split, _ = TM.load_split(env)
@@ -219,7 +240,7 @@ def main() -> None:
         sys.exit(3)
     if runner.failed:
         sys.exit(f"{len(runner.failed)} runs failed (see experiments.json and logs/): {runner.failed}")
-    if set(a.models) == set(M.ALL_MODELS):
+    if set(a.models) == set(M.ALL_MODELS) and not ablation:
         cmd = [sys.executable, "-u", str(HERE / "evaluate_multidb.py"), "--out", str(env.out), "--splits", str(env.splits)]
         subprocess.run(cmd + (["--smoke"] if a.smoke else []), check=True)
     print(f"[ALL RUNS COMPLETE] {(time.time() - START) / 60:.1f} min", flush=True)
