@@ -176,7 +176,7 @@ def main() -> None:
     ap.add_argument("--estimate", action="store_true")
     ap.add_argument("--max-hours", type=float, default=8.5, help="stop cleanly before this many hours (0 = no limit)")
     ap.add_argument("--workers", type=int, help="parallel neural processes (default: one per GPU)")
-    ap.add_argument("--models", nargs="*", default=M.ALL_MODELS, choices=M.ALL_MODELS + M.V2_MODELS)
+    ap.add_argument("--models", nargs="*", default=M.ALL_MODELS, choices=M.ALL_MODELS_V2)
     ap.add_argument("--resume-from", nargs="*", default=[], help="earlier results folders or zips")
     ap.add_argument("--loss", choices=["ce", "focal"], default="ce")
     ap.add_argument("--focal-gamma", type=float, default=2.0)

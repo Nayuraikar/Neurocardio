@@ -320,7 +320,7 @@ def train(env: T.Env, name: str, seed: int, max_epochs: int = MAX_EPOCHS, tag: s
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--model", choices=M.ALL_MODELS, required=True)
+    ap.add_argument("--model", choices=M.ALL_MODELS_V2, required=True)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--max-epochs", type=int, default=MAX_EPOCHS)
     ap.add_argument("--tag", default="")
